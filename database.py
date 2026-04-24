@@ -15,6 +15,7 @@ class DatabaseManager:
     def __init__(self, db_path: str = None):
         self.db_path = db_path or DATA_COLLECTION_CONFIG['database_path']
         self._init_database()
+        self._migrate_database()
     
     @contextmanager
     def get_connection(self):
@@ -73,6 +74,7 @@ class DatabaseManager:
                     bed_number TEXT NOT NULL,
                     alarm_type TEXT NOT NULL,
                     alarm_level TEXT NOT NULL,
+                    parameter TEXT,
                     message TEXT NOT NULL,
                     timestamp TEXT NOT NULL,
                     acknowledged INTEGER NOT NULL DEFAULT 0,
@@ -129,6 +131,22 @@ class DatabaseManager:
             cursor.execute('CREATE INDEX IF NOT EXISTS idx_call_records_patient ON call_records(patient_id)')
             
             conn.commit()
+    
+    def _migrate_database(self):
+        with self.get_connection() as conn:
+            cursor = conn.cursor()
+            
+            try:
+                cursor.execute('PRAGMA table_info(alarms)')
+                columns = [row[1] for row in cursor.fetchall()]
+                
+                if 'parameter' not in columns:
+                    print("[DATABASE MIGRATION] 正在添加 'parameter' 列到 alarms 表...")
+                    cursor.execute('ALTER TABLE alarms ADD COLUMN parameter TEXT')
+                    conn.commit()
+                    print("[DATABASE MIGRATION] 数据库迁移完成")
+            except sqlite3.OperationalError as e:
+                print(f"[DATABASE MIGRATION WARNING] 迁移检查失败: {e}")
     
     def add_patient(self, patient: Patient) -> bool:
         with self.get_connection() as conn:
@@ -229,7 +247,7 @@ class DatabaseManager:
     def get_vital_signs_history(self, patient_id: str, hours: int = 24) -> List[VitalSigns]:
         with self.get_connection() as conn:
             cursor = conn.cursor()
-            since = datetime.now().isoformat()  # This is simplified, should calculate actual time
+            since = datetime.now().isoformat()
             cursor.execute('''
                 SELECT * FROM vital_signs 
                 WHERE patient_id = ? 
@@ -244,12 +262,13 @@ class DatabaseManager:
                 cursor.execute('''
                     INSERT INTO alarms (
                         alarm_id, patient_id, bed_number, alarm_type, alarm_level,
-                        message, timestamp, acknowledged, acknowledged_by, acknowledged_at,
-                        resolved, resolved_by, resolved_at, notes
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        parameter, message, timestamp, acknowledged, acknowledged_by, 
+                        acknowledged_at, resolved, resolved_by, resolved_at, notes
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ''', (
                     alarm.alarm_id, alarm.patient_id, alarm.bed_number,
                     alarm.alarm_type.name, alarm.alarm_level.name,
+                    alarm.parameter,
                     alarm.message, alarm.timestamp.isoformat(),
                     1 if alarm.acknowledged else 0, alarm.acknowledged_by,
                     alarm.acknowledged_at.isoformat() if alarm.acknowledged_at else None,
@@ -260,6 +279,32 @@ class DatabaseManager:
                 conn.commit()
                 return True
             except sqlite3.IntegrityError:
+                return False
+            except sqlite3.OperationalError as e:
+                if 'no such column' in str(e):
+                    print(f"[DATABASE] 列不存在，尝试向后兼容模式: {e}")
+                    try:
+                        cursor.execute('''
+                            INSERT INTO alarms (
+                                alarm_id, patient_id, bed_number, alarm_type, alarm_level,
+                                message, timestamp, acknowledged, acknowledged_by, 
+                                acknowledged_at, resolved, resolved_by, resolved_at, notes
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ''', (
+                            alarm.alarm_id, alarm.patient_id, alarm.bed_number,
+                            alarm.alarm_type.name, alarm.alarm_level.name,
+                            alarm.message, alarm.timestamp.isoformat(),
+                            1 if alarm.acknowledged else 0, alarm.acknowledged_by,
+                            alarm.acknowledged_at.isoformat() if alarm.acknowledged_at else None,
+                            1 if alarm.resolved else 0, alarm.resolved_by,
+                            alarm.resolved_at.isoformat() if alarm.resolved_at else None,
+                            alarm.notes
+                        ))
+                        conn.commit()
+                        return True
+                    except Exception as e2:
+                        print(f"[DATABASE ERROR] 向后兼容模式也失败: {e2}")
+                        return False
                 return False
     
     def get_active_alarms(self) -> List[Alarm]:
@@ -419,12 +464,15 @@ class DatabaseManager:
         )
     
     def _row_to_alarm(self, row) -> Alarm:
+        parameter = self._safe_get_row_value(row, 'parameter', 'unknown')
+        
         return Alarm(
             alarm_id=row['alarm_id'],
             patient_id=row['patient_id'],
             bed_number=row['bed_number'],
             alarm_type=AlarmType[row['alarm_type']],
             alarm_level=AlarmLevel[row['alarm_level']],
+            parameter=parameter,
             message=row['message'],
             timestamp=datetime.fromisoformat(row['timestamp']),
             acknowledged=bool(row['acknowledged']),
@@ -435,6 +483,12 @@ class DatabaseManager:
             resolved_at=datetime.fromisoformat(row['resolved_at']) if row['resolved_at'] else None,
             notes=row['notes']
         )
+    
+    def _safe_get_row_value(self, row, key: str, default_value):
+        try:
+            return row[key]
+        except (KeyError, IndexError):
+            return default_value
     
     def _row_to_nursing_record(self, row) -> NursingRecord:
         medications = json.loads(row['medications']) if row['medications'] else None

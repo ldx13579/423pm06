@@ -82,6 +82,7 @@ class Alarm:
     bed_number: str
     alarm_type: AlarmType
     alarm_level: AlarmLevel
+    parameter: str
     message: str
     timestamp: datetime = field(default_factory=datetime.now)
     acknowledged: bool = False
