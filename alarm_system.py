@@ -1,12 +1,13 @@
 import uuid
-import platform
 from datetime import datetime
 from typing import Dict, List, Optional, Callable, Any
 from threading import Thread, Event, Lock
-from queue import Queue
 
 from models import VitalSigns, Patient, Alarm, AlarmType, AlarmLevel, PatientStatus
 from config import VITAL_SIGN_THRESHOLDS, ALARM_CONFIG
+from hardware_interface import (
+    HardwareManager, HardwareBackendType, AlarmLightState
+)
 
 
 class ConfigValidator:
@@ -69,78 +70,6 @@ class ConfigValidator:
                     validated[key] = default_value
         
         return validated
-
-
-class HardwareAlarmInterface:
-    def __init__(self):
-        self._sound_device = None
-        self._light_device = None
-        self._initialized = False
-    
-    def initialize(self):
-        try:
-            print("[HARDWARE] 正在初始化硬件报警接口...")
-            self._initialized = True
-            print("[HARDWARE] 硬件接口初始化完成（模拟模式）")
-        except Exception as e:
-            print(f"[HARDWARE ERROR] 硬件初始化失败: {e}")
-            self._initialized = False
-    
-    def trigger_sound(self, level: AlarmLevel) -> bool:
-        if not self._initialized:
-            return False
-        
-        try:
-            freq_map = {
-                AlarmLevel.CRITICAL: 1000,
-                AlarmLevel.HIGH: 800,
-                AlarmLevel.MEDIUM: 600,
-                AlarmLevel.LOW: 500
-            }
-            duration_map = {
-                AlarmLevel.CRITICAL: 500,
-                AlarmLevel.HIGH: 400,
-                AlarmLevel.MEDIUM: 300,
-                AlarmLevel.LOW: 200
-            }
-            
-            freq = freq_map.get(level, 500)
-            duration = duration_map.get(level, 200)
-            
-            print(f"[HARDWARE SOUND] 播放警报音: 频率={freq}Hz, 持续={duration}ms, 级别={level.value}")
-            
-            if platform.system() == 'Windows':
-                import winsound
-                winsound.Beep(freq, duration)
-            
-            return True
-        except Exception as e:
-            print(f"[HARDWARE ERROR] 声音触发失败: {e}")
-            return False
-    
-    def trigger_flash(self, level: AlarmLevel, is_on: bool) -> bool:
-        if not self._initialized:
-            return False
-        
-        try:
-            color_map = {
-                AlarmLevel.CRITICAL: "红色",
-                AlarmLevel.HIGH: "橙色",
-                AlarmLevel.MEDIUM: "黄色",
-                AlarmLevel.LOW: "白色"
-            }
-            color = color_map.get(level, "白色")
-            state = "开启" if is_on else "关闭"
-            
-            print(f"[HARDWARE LIGHT] 警报灯{state}: 颜色={color}, 级别={level.value}")
-            return True
-        except Exception as e:
-            print(f"[HARDWARE ERROR] 灯光触发失败: {e}")
-            return False
-    
-    def stop_all(self):
-        print("[HARDWARE] 停止所有硬件报警")
-        self._initialized = False
 
 
 class ThresholdChecker:
@@ -300,9 +229,9 @@ class ThresholdChecker:
 
 
 class PerAlarmNotifier:
-    def __init__(self, alarm_id: str, hardware_interface: HardwareAlarmInterface, config: Dict):
+    def __init__(self, alarm_id: str, hardware_manager: HardwareManager, config: Dict):
         self.alarm_id = alarm_id
-        self.hardware_interface = hardware_interface
+        self.hardware_manager = hardware_manager
         self.config = config
         self._stop_event = Event()
         self._is_sounding = False
@@ -336,7 +265,16 @@ class PerAlarmNotifier:
                 max_repeats = self.config.get('max_repeats', 5)
                 
                 while not self._stop_event.is_set() and repeat_count < max_repeats:
-                    self.hardware_interface.trigger_sound(level)
+                    duration_map = {
+                        AlarmLevel.CRITICAL: 500,
+                        AlarmLevel.HIGH: 400,
+                        AlarmLevel.MEDIUM: 300,
+                        AlarmLevel.LOW: 200
+                    }
+                    duration = duration_map.get(level, 200)
+                    
+                    self.hardware_manager.trigger_sound(level, duration)
+                    
                     self._stop_event.wait(self.config.get('repeat_interval', 10))
                     repeat_count += 1
             finally:
@@ -358,12 +296,16 @@ class PerAlarmNotifier:
                 
                 while not self._stop_event.is_set() and flash_count < max_flashes:
                     is_on = flash_count % 2 == 0
-                    self.hardware_interface.trigger_flash(level, is_on)
+                    
+                    state = AlarmLightState.ON if is_on else AlarmLightState.OFF
+                    self.hardware_manager.trigger_light(level, state)
+                    
                     self._stop_event.wait(flash_interval)
                     flash_count += 1
             finally:
                 with self._lock:
                     self._is_flashing = False
+                    self.hardware_manager.trigger_light(level, AlarmLightState.OFF)
         
         self._flash_thread = Thread(target=flash_loop, daemon=True)
         self._flash_thread.start()
@@ -387,17 +329,16 @@ class PerAlarmNotifier:
 
 
 class AlarmNotifier:
-    def __init__(self):
+    def __init__(self, hardware_manager: HardwareManager = None):
         self.config = ConfigValidator.validate_alarm_config(ALARM_CONFIG)
-        self.hardware_interface = HardwareAlarmInterface()
-        self.hardware_interface.initialize()
+        self.hardware_manager = hardware_manager or HardwareManager()
         self._per_alarm_notifiers: Dict[str, PerAlarmNotifier] = {}
         self._lock = Lock()
     
     def trigger_alarm(self, alarm: Alarm):
         with self._lock:
             if alarm.alarm_id not in self._per_alarm_notifiers:
-                notifier = PerAlarmNotifier(alarm.alarm_id, self.hardware_interface, self.config)
+                notifier = PerAlarmNotifier(alarm.alarm_id, self.hardware_manager, self.config)
                 self._per_alarm_notifiers[alarm.alarm_id] = notifier
                 notifier.trigger_alarm(alarm)
     
@@ -419,14 +360,14 @@ class AlarmNotifier:
             for alarm_id, notifier in list(self._per_alarm_notifiers.items()):
                 notifier.stop()
             self._per_alarm_notifiers.clear()
-            self.hardware_interface.stop_all()
+            self.hardware_manager.stop_all()
 
 
 class AlarmManager:
-    def __init__(self, db_manager):
+    def __init__(self, db_manager, hardware_manager: HardwareManager = None):
         self.db_manager = db_manager
         self.threshold_checker = ThresholdChecker()
-        self.notifier = AlarmNotifier()
+        self.notifier = AlarmNotifier(hardware_manager)
         self.active_alarms: Dict[str, Alarm] = {}
         self.alarm_history: List[Alarm] = []
         self._lock = Lock()
@@ -485,7 +426,11 @@ class AlarmManager:
                 with self._lock:
                     self.active_alarms[alarm.alarm_id] = alarm
                 
-                self.db_manager.add_alarm(alarm)
+                db_success = self.db_manager.add_alarm(alarm)
+                if db_success:
+                    print(f"[DATABASE] 警报已持久化到数据库: {alarm.alarm_id}")
+                else:
+                    print(f"[DATABASE WARNING] 警报持久化失败: {alarm.alarm_id}")
                 
                 self.notifier.trigger_alarm(alarm)
                 
