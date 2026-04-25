@@ -1,6 +1,6 @@
 import uuid
 from datetime import datetime, timedelta
-from typing import Dict, List, Optional, Any, Tuple
+from typing import Dict, List, Optional, Any, Tuple, Set
 from threading import Lock
 
 from models import (
@@ -255,6 +255,72 @@ class FamilyAccessManager:
             
             return False, f"没有 {requested_permission.value} 的权限"
     
+    def can_view_vital_signs(self, family_id: str, patient_id: str) -> Tuple[bool, str]:
+        return self.validate_access(family_id, patient_id, AccessPermission.VITAL_SIGNS)
+    
+    def can_view_nursing_records(self, family_id: str, patient_id: str) -> Tuple[bool, str]:
+        return self.validate_access(family_id, patient_id, AccessPermission.NURSING_RECORDS)
+    
+    def can_receive_alerts(self, family_id: str, patient_id: str) -> Tuple[bool, str]:
+        return self.validate_access(family_id, patient_id, AccessPermission.ALERTS)
+    
+    def has_all_permissions(self, family_id: str, patient_id: str) -> Tuple[bool, str]:
+        return self.validate_access(family_id, patient_id, AccessPermission.ALL)
+    
+    def validate_multiple_permissions(
+        self,
+        family_id: str,
+        patient_id: str,
+        requested_permissions: List[AccessPermission]
+    ) -> Dict[AccessPermission, Tuple[bool, str]]:
+        results = {}
+        for permission in requested_permissions:
+            results[permission] = self.validate_access(family_id, patient_id, permission)
+        return results
+    
+    def get_family_permissions(
+        self,
+        family_id: str,
+        patient_id: str
+    ) -> List[AccessPermission]:
+        with self._lock:
+            active_auths = self._get_active_authorizations(family_id, patient_id)
+            
+            if not active_auths:
+                return []
+            
+            all_permissions = set()
+            now = datetime.now()
+            
+            for auth in active_auths:
+                if auth.end_time and auth.end_time < now:
+                    continue
+                
+                if AccessPermission.ALL in auth.permissions:
+                    return [AccessPermission.ALL]
+                
+                all_permissions.update(auth.permissions)
+            
+            return list(all_permissions)
+    
+    def validate_authorization(self, auth_id: str) -> Tuple[bool, str]:
+        with self._lock:
+            auth = self._get_authorization_by_id(auth_id)
+            if not auth:
+                return False, "授权不存在"
+            
+            if not auth.is_active:
+                return False, "授权已被撤销"
+            
+            now = datetime.now()
+            if auth.end_time and auth.end_time < now:
+                return False, "授权已过期"
+            
+            if auth.start_time > now:
+                return False, "授权尚未生效"
+            
+            return True, "授权有效"
+    
     def log_access(
         self,
         auth_id: str,
@@ -369,6 +435,70 @@ class FamilyAccessManager:
                 })
             
             return auths
+    
+    def get_family_by_phone(self, phone: str) -> Optional[FamilyMember]:
+        with self.db_manager.get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute('SELECT * FROM family_members WHERE phone = ?', (phone,))
+            row = cursor.fetchone()
+            
+            if row:
+                return self._row_to_family_member(row)
+        
+        return None
+    
+    def get_family_by_wechat(self, wechat_openid: str) -> Optional[FamilyMember]:
+        with self.db_manager.get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute('SELECT * FROM family_members WHERE wechat_openid = ?', (wechat_openid,))
+            row = cursor.fetchone()
+            
+            if row:
+                return self._row_to_family_member(row)
+        
+        return None
+    
+    def update_family_info(
+        self,
+        family_id: str,
+        name: Optional[str] = None,
+        relation: Optional[str] = None,
+        phone: Optional[str] = None,
+        wechat_openid: Optional[str] = None
+    ) -> bool:
+        with self._lock:
+            family = self._get_family_member_by_id(family_id)
+            if not family:
+                return False
+            
+            updates = []
+            values = []
+            
+            if name is not None:
+                updates.append("name = ?")
+                values.append(name)
+            if relation is not None:
+                updates.append("relation = ?")
+                values.append(relation)
+            if phone is not None:
+                updates.append("phone = ?")
+                values.append(phone)
+            if wechat_openid is not None:
+                updates.append("wechat_openid = ?")
+                values.append(wechat_openid)
+            
+            if not updates:
+                return True
+            
+            with self.db_manager.get_connection() as conn:
+                cursor = conn.cursor()
+                sql = f"UPDATE family_members SET {', '.join(updates)} WHERE family_id = ?"
+                values.append(family_id)
+                cursor.execute(sql, values)
+                conn.commit()
+            
+            print(f"[FAMILY ACCESS] 家属信息已更新: {family_id}")
+            return True
     
     def _get_family_member_by_id(self, family_id: str) -> Optional[FamilyMember]:
         with self.db_manager.get_connection() as conn:

@@ -64,8 +64,40 @@ class TrendChartManager:
             trend_data.temperature.append(vs.temperature)
         
         trend_data.calculate_stats()
+        self._calculate_data_coverage(trend_data, hours)
         
         return trend_data
+    
+    def _calculate_data_coverage(self, trend_data: TrendChartData, hours: int):
+        total_time_range = trend_data.end_time - trend_data.start_time
+        total_minutes = total_time_range.total_seconds() / 60
+        
+        if not trend_data.timestamps:
+            coverage_percentage = 0
+        else:
+            time_gaps = []
+            for i in range(1, len(trend_data.timestamps)):
+                gap = trend_data.timestamps[i] - trend_data.timestamps[i-1]
+                time_gaps.append(gap.total_seconds() / 60)
+            
+            total_data_time = 0
+            for i, ts in enumerate(trend_data.timestamps):
+                if i < len(trend_data.timestamps) - 1:
+                    next_ts = trend_data.timestamps[i+1]
+                    data_interval = (next_ts - ts).total_seconds() / 60
+                    total_data_time += data_interval
+                else:
+                    end_gap = (trend_data.end_time - ts).total_seconds() / 60
+                    total_data_time += end_gap
+            
+            coverage_percentage = (total_data_time / total_minutes) * 100
+        
+        trend_data.stats['data_coverage'] = {
+            'percentage': round(coverage_percentage, 1),
+            'total_time_range_hours': round(hours, 1),
+            'data_points': len(trend_data.timestamps),
+            'time_gaps_count': len(trend_data.timestamps) - 1 if trend_data.timestamps else 0
+        }
     
     def generate_comparison_data(
         self,

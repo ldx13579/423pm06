@@ -4,11 +4,19 @@ from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Any, Callable
 from queue import Queue
 from threading import Thread, Event, Lock
+from enum import Enum
 
 from models import (
     NursingTask, TaskReminder,
     TaskStatus, TaskPriority
 )
+
+
+class NotificationType(Enum):
+    LOCAL = "本地通知"
+    EMAIL = "邮件通知"
+    SMS = "短信通知"
+    APP = "应用推送"
 
 
 class TaskScheduler:
@@ -20,8 +28,11 @@ class TaskScheduler:
         self._stop_event = Event()
         self._scheduler_thread: Optional[Thread] = None
         self._reminder_callbacks: List[Callable] = []
+        self._notification_queue = Queue()
+        self._notification_thread: Optional[Thread] = None
         
         self._init_database_tables()
+        self._start_notification_processor()
     
     def _init_database_tables(self):
         with self.db_manager.get_connection() as conn:
@@ -74,6 +85,84 @@ class TaskScheduler:
             cursor.execute('CREATE INDEX IF NOT EXISTS idx_reminders_time ON task_reminders(reminder_time)')
             
             conn.commit()
+    
+    def _start_notification_processor(self):
+        def process_notifications():
+            while not self._stop_event.is_set():
+                try:
+                    notification = self._notification_queue.get(timeout=1)
+                    self._process_notification(notification)
+                    self._notification_queue.task_done()
+                except Exception:
+                    pass
+        
+        self._notification_thread = Thread(target=process_notifications, daemon=True)
+        self._notification_thread.start()
+    
+    def _process_notification(self, notification: Dict[str, Any]):
+        try:
+            notif_type = notification.get('type')
+            task = notification.get('task')
+            reminder = notification.get('reminder')
+            recipient = notification.get('recipient')
+            
+            if notif_type == NotificationType.LOCAL:
+                self._send_local_notification(task, reminder)
+            elif notif_type == NotificationType.EMAIL:
+                self._send_email_notification(task, reminder, recipient)
+            elif notif_type == NotificationType.SMS:
+                self._send_sms_notification(task, reminder, recipient)
+            elif notif_type == NotificationType.APP:
+                self._send_app_notification(task, reminder, recipient)
+        except Exception as e:
+            print(f"[NOTIFICATION ERROR] 处理通知失败: {e}")
+    
+    def _send_local_notification(self, task: NursingTask, reminder: TaskReminder):
+        patient = self.db_manager.get_patient(task.patient_id)
+        patient_name = patient.name if patient else "未知"
+        
+        print(f"\n[LOCAL NOTIFICATION] 📢 任务提醒")
+        print(f"  类型: {reminder.reminder_type}")
+        print(f"  患者: {patient_name} (床位 {task.bed_number})")
+        print(f"  任务: {task.task_name}")
+        print(f"  计划时间: {task.scheduled_time.strftime('%Y-%m-%d %H:%M')}")
+        print(f"  优先级: {task.priority.value}")
+        print(f"  责任护士: {task.assigned_nurse_name or '未分配'}")
+        
+        try:
+            if threading.current_thread() == threading.main_thread():
+                import platform
+                if platform.system() == 'Windows':
+                    from win10toast import ToastNotifier
+                    toaster = ToastNotifier()
+                    toaster.show_toast(
+                        "🏥 护理任务提醒",
+                        f"{reminder.reminder_type}\n{patient_name} - {task.task_name}\n{task.scheduled_time.strftime('%H:%M')}",
+                        duration=10,
+                        icon_path=None
+                    )
+        except ImportError:
+            print("[NOTIFICATION] win10toast 未安装，无法显示Windows通知")
+        except Exception as e:
+            print(f"[NOTIFICATION ERROR] 发送本地通知失败: {e}")
+    
+    def _send_email_notification(self, task: NursingTask, reminder: TaskReminder, recipient: str):
+        print(f"[EMAIL NOTIFICATION] 📧 发送邮件提醒到: {recipient}")
+        print(f"  任务: {task.task_name}")
+        print(f"  患者: {task.bed_number}")
+        print(f"  时间: {task.scheduled_time}")
+        
+    def _send_sms_notification(self, task: NursingTask, reminder: TaskReminder, recipient: str):
+        print(f"[SMS NOTIFICATION] 📱 发送短信提醒到: {recipient}")
+        print(f"  任务: {task.task_name}")
+        print(f"  患者: {task.bed_number}")
+        print(f"  时间: {task.scheduled_time}")
+    
+    def _send_app_notification(self, task: NursingTask, reminder: TaskReminder, recipient: str):
+        print(f"[APP NOTIFICATION] 📲 发送应用推送提醒到: {recipient}")
+        print(f"  任务: {task.task_name}")
+        print(f"  患者: {task.bed_number}")
+        print(f"  时间: {task.scheduled_time}")
     
     def add_task(
         self,
@@ -138,6 +227,8 @@ class TaskScheduler:
             print(f"  任务: {task_name}")
             print(f"  计划时间: {scheduled_time.strftime('%Y-%m-%d %H:%M')}")
             print(f"  优先级: {priority.value}")
+            if assigned_nurse_name:
+                print(f"  分配护士: {assigned_nurse_name}")
             
             return task
     
@@ -368,6 +459,21 @@ class TaskScheduler:
                     callback(task, reminder)
                 except Exception as e:
                     print(f"[TASK SCHEDULER ERROR] 回调执行错误: {e}")
+            
+            self._notification_queue.put({
+                'type': NotificationType.LOCAL,
+                'task': task,
+                'reminder': reminder,
+                'recipient': task.assigned_nurse_name
+            })
+            
+            if task.assigned_nurse_name:
+                self._notification_queue.put({
+                    'type': NotificationType.APP,
+                    'task': task,
+                    'reminder': reminder,
+                    'recipient': task.assigned_nurse_name
+                })
     
     def _check_overdue_tasks(self):
         now = datetime.now()
@@ -405,6 +511,13 @@ class TaskScheduler:
                 print(f"  患者: {patient_name} (床位 {task.bed_number})")
                 print(f"  任务: {task.task_name}")
                 print(f"  计划时间: {task.scheduled_time.strftime('%Y-%m-%d %H:%M')}")
+                
+                self._notification_queue.put({
+                    'type': NotificationType.LOCAL,
+                    'task': task,
+                    'reminder': None,
+                    'recipient': task.assigned_nurse_name
+                })
     
     def acknowledge_reminder(
         self,

@@ -307,15 +307,25 @@ class MedicationManager:
         patient_id: str,
         scanned_barcode: str,
         nurse_id: str,
-        nurse_name: str
+        nurse_name: str,
+        patient_diagnosis: Optional[str] = None
     ) -> Tuple[VerificationResult, Optional[MedicationVerification]]:
         with self._lock:
+            # 1. 扫描条码识别药品
             medication = self.get_medication_by_barcode(scanned_barcode)
             if not medication:
                 error_msg = f"扫描条码 '{scanned_barcode}' 未找到对应药品"
                 print(f"[VERIFICATION ERROR] {error_msg}")
                 return VerificationResult.MEDICATION_NOT_FOUND, None
             
+            # 2. 检查患者信息
+            patient = self.db_manager.get_patient(patient_id)
+            if not patient:
+                error_msg = f"患者不存在: {patient_id}"
+                print(f"[VERIFICATION ERROR] {error_msg}")
+                return VerificationResult.PATIENT_MISMATCH, None
+            
+            # 3. 查找匹配的医嘱
             active_orders = self.get_active_orders_by_patient(patient_id)
             matching_order = None
             
@@ -325,22 +335,41 @@ class MedicationManager:
                     break
             
             if not matching_order:
-                patient = self.db_manager.get_patient(patient_id)
-                patient_name = patient.name if patient else "未知"
-                error_msg = f"患者 {patient_name} (床位 {patient.bed_number if patient else '未知'}) 没有该药品的有效医嘱"
+                error_msg = f"患者 {patient.name} (床位 {patient.bed_number}) 没有该药品的有效医嘱"
                 print(f"[VERIFICATION ERROR] {error_msg}")
                 return VerificationResult.PATIENT_MISMATCH, None
             
+            # 4. 检查医嘱状态
             if matching_order.status != OrderStatus.ACTIVE:
                 error_msg = f"医嘱状态异常: {matching_order.status.value}"
                 print(f"[VERIFICATION ERROR] {error_msg}")
                 return VerificationResult.ORDER_NOT_ACTIVE, None
             
+            # 5. 检查给药时间
             now = datetime.now()
             if matching_order.start_time > now:
                 error_msg = f"给药时间未到，应在 {matching_order.start_time.strftime('%Y-%m-%d %H:%M')} 之后给药"
                 print(f"[VERIFICATION WARNING] {error_msg}")
             
+            if matching_order.end_time and matching_order.end_time < now:
+                error_msg = f"医嘱已过期，结束时间为 {matching_order.end_time.strftime('%Y-%m-%d %H:%M')}"
+                print(f"[VERIFICATION ERROR] {error_msg}")
+                return VerificationResult.ORDER_NOT_ACTIVE, None
+            
+            # 6. 检查是否在规定时间内重复给药
+            if self._check_recent_verification(matching_order.order_id):
+                error_msg = f"该药品在短时间内已经给药，请勿重复给药"
+                print(f"[VERIFICATION ERROR] {error_msg}")
+                return VerificationResult.ALREADY_GIVEN, None
+            
+            # 7. 检查禁忌症
+            if patient_diagnosis and medication.contraindications:
+                if self._check_contraindication(patient_diagnosis, medication.contraindications):
+                    error_msg = f"患者诊断与该药品存在禁忌症: {medication.contraindications}"
+                    print(f"[VERIFICATION ERROR] {error_msg}")
+                    return VerificationResult.CONTRAINDICATION, None
+            
+            # 8. 验证成功，创建验证记录
             verification = MedicationVerification(
                 verification_id=str(uuid.uuid4()),
                 patient_id=patient_id,
@@ -355,6 +384,7 @@ class MedicationManager:
                 error_message=None
             )
             
+            # 9. 保存验证记录到数据库
             with self.db_manager.get_connection() as conn:
                 cursor = conn.cursor()
                 cursor.execute('''
@@ -374,15 +404,49 @@ class MedicationManager:
                 ))
                 conn.commit()
             
-            patient = self.db_manager.get_patient(patient_id)
+            # 10. 输出验证结果
             print(f"[VERIFICATION SUCCESS] 验证通过:")
-            print(f"  患者: {patient.name if patient else '未知'}")
+            print(f"  患者: {patient.name}")
             print(f"  床位: {matching_order.bed_number}")
             print(f"  药品: {medication.name}")
             print(f"  剂量: {matching_order.dosage}")
+            print(f"  频次: {matching_order.frequency}")
+            print(f"  途径: {matching_order.route}")
             print(f"  核对护士: {nurse_name}")
+            print(f"  医嘱医生: {matching_order.doctor_name}")
+            
+            if medication.side_effects:
+                print(f"  注意事项: {medication.side_effects}")
             
             return VerificationResult.SUCCESS, verification
+    
+    def _check_recent_verification(self, order_id: str, time_window_minutes: int = 120) -> bool:
+        time_window = datetime.now() - timedelta(minutes=time_window_minutes)
+        
+        with self.db_manager.get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute('''
+                SELECT COUNT(*) FROM medication_verifications 
+                WHERE order_id = ? AND verification_time >= ? AND is_valid = 1
+            ''', (order_id, time_window.isoformat()))
+            
+            count = cursor.fetchone()[0]
+            return count > 0
+    
+    def _check_contraindication(self, diagnosis: str, contraindications: str) -> bool:
+        diagnosis_lower = diagnosis.lower()
+        contraindications_lower = contraindications.lower()
+        
+        keywords = [
+            '过敏', '禁用', '禁忌', '不宜', '慎用',
+            '高血压', '低血压', '糖尿病', '心脏病', '肝', '肾'
+        ]
+        
+        for keyword in keywords:
+            if keyword in contraindications_lower and keyword in diagnosis_lower:
+                return True
+        
+        return False
     
     def cancel_order(self, order_id: str, cancelled_by: str, reason: str = "") -> bool:
         with self._lock:
@@ -417,6 +481,23 @@ class MedicationManager:
             ''', (patient_id, limit))
             
             return [self._row_to_verification(row) for row in cursor.fetchall()]
+    
+    def get_medication_by_scan(self, barcode: str) -> Optional[Dict[str, Any]]:
+        medication = self.get_medication_by_barcode(barcode)
+        if not medication:
+            return None
+        
+        return {
+            'medication_id': medication.medication_id,
+            'name': medication.name,
+            'generic_name': medication.generic_name,
+            'barcode': medication.barcode,
+            'medication_type': medication.medication_type.value,
+            'dosage_unit': medication.dosage_unit,
+            'manufacturer': medication.manufacturer,
+            'contraindications': medication.contraindications,
+            'side_effects': medication.side_effects
+        }
     
     def _row_to_medication(self, row) -> Medication:
         return Medication(
